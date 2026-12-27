@@ -1,0 +1,218 @@
+# Databricks notebook source
+# MAGIC %md
+# MAGIC # Silver: validate daily bars
+# MAGIC Use the same catalog, schema, and prefix as Bronze. `run_pipeline` passes in the
+# MAGIC `batch_id` returned by Bronze.
+# MAGIC Rerun Silver with the same ID to replay the snapshot from the Bronze Delta table without calling Yahoo.
+
+# COMMAND ----------
+active_catalog, active_schema = spark.sql("SELECT current_catalog(), current_schema()").first()
+for name, default in {
+    "catalog": active_catalog,
+    "schema": active_schema,
+    "prefix": "stock_lab",
+    "batch_id": "",
+}.items():
+    dbutils.widgets.text(name, default)
+dbutils.widgets.dropdown("inject_bad_bar", "no", ["yes", "no"])
+dbutils.widgets.dropdown("run_storage_lab", "no", ["yes", "no"])
+
+# COMMAND ----------
+import re
+
+from pyspark.sql import functions as F
+
+from stock_rules import (COLUMNS, KEY, VALID_OHLCV, accepted_bars, classify_bars, parse_snapshots,
+                         rejected_bars, zero_volume_count)
+
+catalog, schema, prefix = (dbutils.widgets.get(k).strip() for k in ("catalog", "schema", "prefix"))
+if not all(re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*", x) for x in (catalog, schema, prefix)):
+    raise ValueError("Use letters, digits, underscores, or hyphens for catalog, schema, and prefix.")
+if catalog.lower() in {"hive_metastore", "spark_catalog"}:
+    raise ValueError("Set the catalog widget to the Unity Catalog catalog used in Bronze.")
+
+def table(suffix):
+    return f"`{catalog}`.`{schema}`.`{prefix}_{suffix}`"
+
+bronze, silver, quarantine = (table(s) for s in ("bronze", "silver", "quarantine"))
+batch_id = dbutils.widgets.get("batch_id").strip()
+if not batch_id:
+    raise ValueError("Set the batch_id widget to the ID printed by Bronze.")
+inject_bad_bar = dbutils.widgets.get("inject_bad_bar") == "yes"
+if not spark.catalog.tableExists(bronze):
+    raise ValueError(f"Run Bronze first with these settings: {bronze}")
+batch = spark.table(bronze).where(F.col("batch_id") == batch_id)
+if not batch.take(1):
+    raise ValueError(f"Batch {batch_id!r} not found in {bronze}. Copy the ID printed by Bronze.")
+
+# COMMAND ----------
+# MAGIC %md
+# MAGIC ## Classify and quarantine
+# MAGIC The rules live in `stock_rules.py`, so the inline checks test the same code. Order:
+# MAGIC 1. Collapse exact duplicates.
+# MAGIC 2. Baseline row checks: `missing_or_unparseable_record`, `invalid_session_date`, `invalid_ohlcv`.
+# MAGIC 3. `weekend_session`: an otherwise valid AAPL, MSFT or NVDA bar dated Saturday or Sunday.
+# MAGIC 4. `fractional_volume`: volume such as `1200.5`. Zero and `1200.0` pass.
+# MAGIC 5. `conflicting_bar_key`: competing values for one key among the bars still valid.
+# MAGIC
+# MAGIC A rejected row keeps the first reason that matches. Zero volume is a warning, counted last on
+# MAGIC accepted bars only.
+# MAGIC The optional negative-volume test leaves Bronze unchanged.
+
+# COMMAND ----------
+bars = parse_snapshots(batch)
+
+if inject_bad_bar:
+    probe = batch.orderBy("source", "symbol").limit(1).select(
+        "source", F.lit("__DQ_TEST__").alias("symbol"), "bar_interval",
+        "requested_from", "requested_to_exclusive",
+        F.lit(False).alias("missing_record"),
+        F.date_format(F.col("requested_from").cast("date"), "yyyy-MM-dd").alias("raw_date"),
+        F.lit(100.0).alias("open"), F.lit(102.0).alias("high"), F.lit(99.0).alias("low"),
+        F.lit(101.0).alias("close"), F.lit(-1.0).alias("volume"),
+        F.col("requested_from").cast("date").alias("bar_date"),
+    )
+    bars = bars.unionByName(probe)
+
+classified = classify_bars(bars)
+accepted = accepted_bars(classified)
+rejected = rejected_bars(classified, batch_id)
+display(accepted.groupBy("source", "symbol").count().orderBy("source", "symbol"))
+display(rejected.groupBy("reject_reason").count())
+zero_volume = zero_volume_count(accepted)
+print(f"WARNING COUNT zero_volume={zero_volume} for batch {batch_id}")
+missing_symbols = batch.select("source", "symbol").distinct().join(
+    accepted.select("source", "symbol").distinct(), ["source", "symbol"], "left_anti"
+).take(10)
+if missing_symbols:
+    print("No valid rows for:", [(row.source, row.symbol) for row in missing_symbols])
+if inject_bad_bar:
+    assert rejected.where("symbol = '__DQ_TEST__' AND reject_reason = 'invalid_ohlcv'").take(1)
+
+# COMMAND ----------
+# MAGIC %md
+# MAGIC ## Write managed Delta tables
+# MAGIC A `MERGE` keeps one row per bar key in this single-writer lab. Delta's `NOT NULL` and
+# MAGIC `CHECK` constraints protect Silver even if a writer skips the validation above.
+# MAGIC Replaying an older batch can restore older values for overlapping keys.
+
+# COMMAND ----------
+spark.sql(f"""
+CREATE TABLE IF NOT EXISTS {quarantine} (
+  source STRING, symbol STRING, bar_interval STRING, bar_date DATE,
+  open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE, volume DOUBLE,
+  raw_date STRING, reject_reason STRING, batch_id STRING
+) USING DELTA
+""")
+rejected.createOrReplaceTempView("lab_rejected_bars")
+spark.sql(f"""
+  INSERT INTO {quarantine} REPLACE WHERE batch_id = :batch
+  SELECT * FROM lab_rejected_bars
+""", args={"batch": batch_id})
+
+spark.sql(f"""
+CREATE TABLE IF NOT EXISTS {silver} (
+  source STRING NOT NULL, symbol STRING NOT NULL, bar_interval STRING NOT NULL,
+  bar_date DATE NOT NULL, open DOUBLE NOT NULL, high DOUBLE NOT NULL,
+  low DOUBLE NOT NULL, close DOUBLE NOT NULL, volume DOUBLE NOT NULL
+) USING DELTA
+""")
+properties = {row.key.lower() for row in spark.sql(f"SHOW TBLPROPERTIES {silver}").collect()}
+if "delta.constraints.valid_ohlcv" not in properties:
+    spark.sql(f"ALTER TABLE {silver} ADD CONSTRAINT valid_ohlcv CHECK ({VALID_OHLCV})")
+
+accepted.createOrReplaceTempView("lab_accepted_bars")
+match = " AND ".join(f"t.`{name}` = s.`{name}`" for name in KEY)
+spark.sql(f"""
+  MERGE INTO {silver} t USING lab_accepted_bars s ON {match}
+  WHEN MATCHED THEN UPDATE SET *
+  WHEN NOT MATCHED THEN INSERT *
+""")
+stored = spark.table(silver)
+assert not stored.groupBy(*KEY).count().where("count > 1").take(1)
+assert not stored.where("symbol = '__DQ_TEST__'").take(1)
+print(f"Silver rows across all batches: {stored.count()}")
+
+if inject_bad_bar:
+    try:
+        spark.sql(f"""
+          INSERT INTO {silver}
+          VALUES ('constraint_test', '__DQ_TEST__', '1d', DATE '2025-01-30', 100, 102, 99, 101, -1)
+        """)
+    except Exception as exc:
+        error = str(exc).lower()
+        if "valid_ohlcv" not in error or not any(word in error for word in ("violated", "violation")):
+            raise
+        print("Delta rejected the direct write: valid_ohlcv.")
+    else:
+        spark.sql(f"DELETE FROM {silver} WHERE source = 'constraint_test' AND symbol = '__DQ_TEST__'")
+        raise AssertionError("The Delta CHECK did not reject the negative volume.")
+
+# COMMAND ----------
+# MAGIC %md
+# MAGIC ## Optional: compare layouts
+# MAGIC Set `run_storage_lab` to `yes` to rebuild two dedicated benchmark tables from the
+# MAGIC current batch's accepted bars. Compare monthly partitioning with an unpartitioned
+# MAGIC table before and after `OPTIMIZE`. The sample is too small to measure query speed.
+
+# COMMAND ----------
+if dbutils.widgets.get("run_storage_lab") == "yes":
+    snapshot = stored.join(accepted.select(*KEY), list(KEY), "left_semi").select(*COLUMNS).withColumn(
+        "bar_month", F.trunc("bar_date", "month")
+    )
+    month = snapshot.agg(F.min("bar_month")).first()[0]
+    if month is None:
+        raise ValueError("Storage comparison needs at least one accepted bar.")
+    plain, partitioned = table("bench_plain"), table("bench_month")
+    scratch_ddl = """
+        source STRING, symbol STRING, bar_interval STRING, bar_date DATE,
+        open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE, volume DOUBLE, bar_month DATE
+    """
+    split = F.pmod(F.xxhash64(*KEY), F.lit(4))
+    for target, partition in ((plain, ""), (partitioned, "PARTITIONED BY (bar_month)")):
+        spark.sql(f"DROP TABLE IF EXISTS {target}")
+        spark.sql(f"CREATE TABLE {target} ({scratch_ddl}) USING DELTA {partition}")
+        for bucket in range(4):
+            chunk = snapshot.where(split == bucket)
+            if chunk.take(1):
+                chunk.write.mode("append").saveAsTable(target)
+
+    def layout(target, label):
+        detail = spark.sql(f"DESCRIBE DETAIL {target}").first()
+        return label, detail.numFiles, detail.sizeInBytes
+
+    def assert_same_rows(left, right):
+        assert not left.exceptAll(right).take(1)
+        assert not right.exceptAll(left).take(1)
+
+    stats = [layout(plain, "unpartitioned before OPTIMIZE"),
+             layout(partitioned, "partitioned by month")]
+    assert_same_rows(snapshot, spark.table(partitioned).select(*snapshot.columns))
+    assert_same_rows(snapshot, spark.table(plain).select(*snapshot.columns))
+    display(spark.sql(f"OPTIMIZE {plain}"))
+    stats.append(layout(plain, "unpartitioned after OPTIMIZE"))
+    assert_same_rows(snapshot, spark.table(plain).select(*snapshot.columns))
+    display(spark.createDataFrame(stats, "layout string, active_files long, size_bytes long"))
+
+    for target in (plain, partitioned):
+        print(f"Physical plan for the same month filter on {target}")
+        spark.table(target).where(F.col("bar_month") == month).groupBy(
+            "source", "symbol", "bar_date"
+        ).agg(F.sum("volume").alias("daily_volume")).explain("formatted")
+
+# COMMAND ----------
+# MAGIC %md
+# MAGIC ## Report to the pipeline
+
+# COMMAND ----------
+import json
+
+reject_counts = {row["reject_reason"]: row["count"]
+                 for row in spark.table(quarantine).where(F.col("batch_id") == batch_id)
+                 .groupBy("reject_reason").count().collect()}
+dbutils.notebook.exit(json.dumps({
+    "batch_id": batch_id,
+    "accepted": accepted.count(),
+    "rejected_by_reason": reject_counts,
+    "warnings": {"zero_volume": zero_volume},
+}))
